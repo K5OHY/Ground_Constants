@@ -897,13 +897,32 @@ function gainRows(sig,eps,f,ray){
   const lamKm = 0.29979/f, lamM = 299.79/f, half = ft(lamM/2), quarter = ft(lamM/4);
   const rows = [
     {key:"vert", name:"¼λ vertical, ground-mounted", g:ANG.map(p=>vertDbi(sig,eps,f,p, seaFrac(ray,0.1,p,lamKm)))},
-    {key:"q", ft:quarter, name:`Dipole at ¼λ (${quarter} ft / ${Math.round(lamM/4)} m)`, g:ANG.map(p=>dipoleDbi(sig,eps,f,p,0.25, seaFrac(ray,0.25,p,lamKm), seaFrac(ray,0.25,90,lamKm)))},
-    {key:"h", ft:half, name:`Dipole at ½λ (${half} ft / ${Math.round(lamM/2)} m)`, g:ANG.map(p=>dipoleDbi(sig,eps,f,p,0.5, seaFrac(ray,0.5,p,lamKm), seaFrac(ray,0.5,90,lamKm)))},
+    {key:"q", hl:0.25, ft:quarter, name:`Dipole at ¼λ (${quarter} ft / ${Math.round(lamM/4)} m)`, g:ANG.map(p=>dipoleDbi(sig,eps,f,p,0.25, seaFrac(ray,0.25,p,lamKm), seaFrac(ray,0.25,90,lamKm)))},
+    {key:"h", hl:0.5, ft:half, name:`Dipole at ½λ (${half} ft / ${Math.round(lamM/2)} m)`, g:ANG.map(p=>dipoleDbi(sig,eps,f,p,0.5, seaFrac(ray,0.5,p,lamKm), seaFrac(ray,0.5,90,lamKm)))},
   ];
   const uf = userHeightFt();
-  if(uf){ const hl = uf/3.281/lamM; rows.push({key:"u", ft:Math.round(uf), user:true, name:`Your dipole at ${Math.round(uf)} ft / ${Math.round(uf/3.281)} m (${hl.toFixed(2)}λ)`, g:ANG.map(p=>dipoleDbi(sig,eps,f,p,hl, seaFrac(ray,hl,p,lamKm), seaFrac(ray,hl,90,lamKm)))}); }
+  if(uf){ const hl = uf/3.281/lamM; rows.push({key:"u", hl, ft:Math.round(uf), user:true, name:`Your dipole at ${Math.round(uf)} ft / ${Math.round(uf/3.281)} m (${hl.toFixed(2)}λ)`, g:ANG.map(p=>dipoleDbi(sig,eps,f,p,hl, seaFrac(ray,hl,p,lamKm), seaFrac(ray,hl,90,lamKm)))}); }
   return rows;
 }
+// Dipole minus vertical over the whole 5–10° range, not just its ends: a high dipole's pattern has nulls that can
+// sit between 5° and 10°. Sampled every 0.05°; the mean is in dB with every angle weighted equally (trapezoid rule).
+const BAND = [5,10], BAND_STEP = 0.05;
+function bandGap(sig,eps,f,ray,hLam){
+  const lamKm = 0.29979/f, fSea0 = seaFrac(ray,hLam,90,lamKm), d = [];
+  const n = Math.round((BAND[1]-BAND[0])/BAND_STEP);
+  for(let i=0; i<=n; i++){
+    const p = BAND[0] + i*BAND_STEP;
+    d.push({p, x: dipoleDbi(sig,eps,f,p,hLam, seaFrac(ray,hLam,p,lamKm), fSea0) - vertDbi(sig,eps,f,p, seaFrac(ray,0.1,p,lamKm))});
+  }
+  let s = 0; for(let i=1; i<d.length; i++) s += (d[i].x + d[i-1].x)/2;
+  // stretches of angle where one antenna is ahead, kept when its lead somewhere in them is clear (the verdict's thresholds)
+  const spans = (sign, clear) => { const out = []; let cur = null;
+    for(const q of d){ if(sign*q.x > 0){ if(!cur){ cur = {a:q.p, b:q.p, peak:q.x}; out.push(cur); } cur.b = q.p; if(Math.abs(q.x) > Math.abs(cur.peak)) cur.peak = q.x; } else cur = null; }
+    return out.filter(z => clear(z.peak)); };
+  return {mean: s/n, samples: d, vLead: spans(-1, x => x <= -1), dLead: spans(1, x => x > 2)};
+}
+const gapCat = g => g <= -1 ? 0 : g <= 2 ? 1 : 2;     // who wins over 5–10°, not by how much
+const fmtSpans = sp => sp.map(z => z.b - z.a < 0.1 ? `${z.a.toFixed(1)}°` : `${z.a.toFixed(1)}° to ${z.b.toFixed(1)}°`).join(" and from ");
 const fmtDb = x => (x>=0?"+":"−")+Math.abs(x).toFixed(1)+" dB";
 const fmtDbi = x => (x>=0?"+":"−")+Math.abs(x).toFixed(1);
 const ft = m => Math.round(m*3.281);
@@ -945,17 +964,32 @@ function renderAdvice(D, u, f){
   const byKey = k => rows.find(r=>r.key===k);
   const ref = byKey("u") || byKey("h");          // the dipole the verdict compares against
   const vert = byKey("vert");
-  // compare over the main DX angles (average of 5° and 10°)
-  const gap = ((ref.g[0]-vert.g[0]) + (ref.g[1]-vert.g[1]))/2;
+  // compare over the main DX angles, every angle from 5° to 10°
+  const ray = towardSea ? seaRay : null;
+  const bg = bandGap(sig,eps,f,ray,ref.hl), gap = bg.mean;
   const over = towardSea ? `Looking ${compass(seaRay.az)} across the salt water, ` : seaRows ? "Over land, " : "";
   const cap1 = s => s.charAt(0).toUpperCase()+s.slice(1);
   const dname = `${ref.ft} ft dipole`;
 
   let pill, text, col;
-  if(gap <= -1){ pill="Vertical favored"; col="var(--good)"; text=cap1(`${over}a ground-mounted vertical beats the ${dname} by ${Math.abs(gap).toFixed(1)} dB at 5–10°, in all directions. ${towardSea?"This is the seaside vertical advantage.":"Ground this conductive is where verticals shine."}`); }
-  else if(gap <= 2){ pill=`Vertical ≈ ${dname}`; col="var(--good)"; text=cap1(`${over}a vertical with good radials roughly matches the ${dname} (broadside) at 5–10°. The vertical covers all directions and needs no height; the dipole is stronger at 20° and above.`); }
-  else if(gap <= 4.5){ pill=`${dname} favored broadside`; col="var(--warn)"; text=cap1(`${over}the ${dname} is ${gap.toFixed(1)} dB stronger than a vertical at 5–10°, off its broadside. Off the dipole's ends the vertical does better.`); }
-  else { pill=`${dname} strongly favored broadside`; col="var(--bad)"; text=cap1(`${over}the ${dname} is ${gap.toFixed(1)} dB stronger than a vertical at 5–10°, off its broadside. This ground costs a vertical much of its low-angle signal.`); }
+  if(gap <= -1){ pill="Vertical favored"; col="var(--good)"; text=cap1(`${over}a ground-mounted vertical beats the ${dname} by ${Math.abs(gap).toFixed(1)} dB on average over 5–10°, in all directions. ${towardSea?"This is the seaside vertical advantage.":"Ground this conductive is where verticals shine."}`); }
+  else if(gap <= 2){ pill=`Vertical ≈ ${dname}`; col="var(--good)"; text=cap1(`${over}a vertical with good radials roughly matches the ${dname} (broadside) on average over 5–10°. The vertical covers all directions and needs no height; the dipole is stronger at 20° and above.`); }
+  else if(gap <= 4.5){ pill=`${dname} favored broadside`; col="var(--warn)"; text=cap1(`${over}the ${dname} is ${gap.toFixed(1)} dB stronger than a vertical on average over 5–10°, off its broadside. Off the dipole's ends the vertical does better.`); }
+  else { pill=`${dname} strongly favored broadside`; col="var(--bad)"; text=cap1(`${over}the ${dname} is ${gap.toFixed(1)} dB stronger than a vertical on average over 5–10°, off its broadside. This ground costs a vertical much of its low-angle signal.`); }
+  // the average can hide a stretch of angles where the other antenna leads (e.g. a null in a high dipole's pattern)
+  const cat0 = gapCat(gap), notes = [];
+  if(cat0 !== 0 && bg.vLead.length){ const pk = Math.min(...bg.vLead.map(z=>z.peak));
+    notes.push(`From ${fmtSpans(bg.vLead)}, the vertical leads by up to ${Math.abs(pk).toFixed(1)} dB${cat0===2?", where the dipole's pattern has a null":""}.`); }
+  if(cat0 !== 2 && bg.dLead.length){ const pk = Math.max(...bg.dLead.map(z=>z.peak));
+    notes.push(`From ${fmtSpans(bg.dLead)}, the dipole leads by up to ${pk.toFixed(1)} dB.`); }
+  if(notes.length){ pill += ", but not at every angle"; col = "var(--warn)"; text += " " + notes.join(" ") + " Signals arrive over a spread of angles, so the average is the better guide."; }
+  // one thing to try: how low can the dipole go before the verdict changes? (try the height field)
+  if(ref.ft > 6){
+    const lamFt = lam*3.281; let flip = null;
+    for(let hf = ref.ft - 1; hf >= 5; hf--){ const c = gapCat(bandGap(sig,eps,f,ray,hf/lamFt).mean); if(c !== cat0){ flip = {hf, c}; break; } }
+    const CATN = ["the vertical wins", "it is about even", "the dipole wins"];
+    if(flip) text += ` Height changes this: with the dipole at ${flip.hf} ft (${(flip.hf/lamFt).toFixed(2)}λ) or lower, ${CATN[flip.c]} on average.`;
+  }
   $("vPill").textContent = pill; $("vPill").style.color = col; $("vText").textContent = text;
 
   // does the verdict hold if the ground is wetter or drier?
@@ -963,10 +997,8 @@ function renderAdvice(D, u, f){
   if(u.custom || D.onSea || !D.samples.length){ robust.hidden = true; }
   else {
     const CAT = ["vertical favored","about even","dipole favored"];
-    const cat = g => g <= -1 ? 0 : g <= 2 ? 1 : 2;     // who wins, not by how much
     const per = STATES.map(st=>{ const v = siteValue(D, st.k, f); if(!v) return null;
-      const r = gainRows(v.sig, v.eps, f, towardSea ? seaRay : null), rr = r.find(x=>x.key==="u") || r.find(x=>x.key==="h");
-      return {name:st.name, c:cat(((rr.g[0]-r[0].g[0]) + (rr.g[1]-r[0].g[1]))/2)}; }).filter(Boolean);
+      return {name:st.name, c:gapCat(bandGap(v.sig, v.eps, f, ray, ref.hl).mean)}; }).filter(Boolean);
     const groups = []; for(const x of per){ const last = groups[groups.length-1]; if(last && last.c===x.c) last.names.push(x.name); else groups.push({c:x.c, names:[x.name]}); }
     robust.hidden = false;
     robust.className = "hint2" + (groups.length > 1 ? " warn-text" : "");
